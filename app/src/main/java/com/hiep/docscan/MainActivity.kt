@@ -1,8 +1,7 @@
 package com.hiep.docscan
 
+import android.app.Dialog
 import android.graphics.Bitmap
-import android.graphics.Rect
-import android.graphics.pdf.PdfDocument
 import android.net.Uri
 import android.os.Bundle
 import android.view.View
@@ -17,7 +16,10 @@ import androidx.core.view.WindowInsetsCompat
 import com.google.android.material.button.MaterialButton
 import com.google.android.material.dialog.MaterialAlertDialogBuilder
 import org.opencv.android.OpenCVLoader
+import java.io.ByteArrayOutputStream
 import java.io.File
+import java.util.Locale
+import java.util.concurrent.Executors
 import kotlin.concurrent.thread
 
 class MainActivity : ComponentActivity() {
@@ -25,6 +27,13 @@ class MainActivity : ComponentActivity() {
     private var shot: String? = null
     private var busy = false
     private var editing = false
+    private var level = 1
+    private val thumbs = Executors.newSingleThreadExecutor() // lần lượt từng trang, tránh hết RAM
+
+    private class Level(val label: String, val max: Int, val jpeg: Int)
+    private val levels = listOf(
+        Level("Tối đa (file lớn)", 3200, 95), Level("Cao (khuyên dùng)", 2200, 85),
+        Level("Vừa", 1600, 70), Level("Nhỏ (dễ gửi)", 1200, 55))
 
     private val camera = registerForActivityResult(TakePicture()) { ok -> if (ok) shot?.let { add(it) } }
     private val gallery = registerForActivityResult(PickVisualMedia()) { uri: Uri? ->
@@ -100,7 +109,10 @@ class MainActivity : ComponentActivity() {
             val img = ImageView(this).apply { adjustViewBounds = true; setPadding(dp(16), dp(8), dp(16), dp(8)); setOnClickListener { if (!busy) edit(p) } }
             list.addView(img, -1, dp(240))
             list.addView(button("Xoá trang ${i + 1}") { pages.remove(p); File(p.path).delete(); home() })
-            thread { val b = Scan.render(p, 700); runOnUiThread { img.setImageBitmap(b) } }
+            thumbs.execute {
+                runCatching { Scan.thumb(p, resources.displayMetrics.widthPixels - dp(32), dp(224)) }
+                    .onSuccess { runOnUiThread { img.setImageBitmap(it) } }
+            }
         }
         screen(ScrollView(this).apply { addView(list) },
             button("Chụp") {
@@ -118,9 +130,10 @@ class MainActivity : ComponentActivity() {
         val crop = CropView(this).apply { image = original; quad = p.quad.clone() }
         fun preview() {
             p.quad = crop.quad.clone()
-            work({ Scan.render(p, 1600) }) { b: Bitmap ->
-                val v = ImageView(this).apply { setImageBitmap(b) }
-                MaterialAlertDialogBuilder(this).setView(v).setPositiveButton("Đóng", null).show()
+            work({ Scan.render(p, 2200) }) { b: Bitmap ->
+                Dialog(this, android.R.style.Theme_Black_NoTitleBar_Fullscreen).apply {
+                    setContentView(ZoomView(context, b)); show()
+                }
             }
         }
         lateinit var magic: MaterialButton
@@ -136,25 +149,55 @@ class MainActivity : ComponentActivity() {
 
     private fun askName() {
         val input = EditText(this).apply { setText("TaiLieu_${System.currentTimeMillis() / 1000}"); setSingleLine() }
-        MaterialAlertDialogBuilder(this).setTitle("Tên file PDF").setView(input)
+        val group = RadioGroup(this)
+        levels.forEachIndexed { i, l -> group.addView(RadioButton(this).apply { text = l.label; id = i + 1 }) }
+        group.check(level + 1)
+        val box = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL; setPadding(dp(24), 0, dp(24), 0)
+            addView(input); addView(group)
+        }
+        MaterialAlertDialogBuilder(this).setTitle("Lưu PDF").setView(box)
             .setPositiveButton("Lưu") { _, _ ->
                 val n = input.text.toString().trim().removeSuffix(".pdf").replace(Regex("[\\\\/:*?\"<>|]"), "_")
+                level = group.checkedRadioButtonId - 1
                 savePdf.launch("${n.ifEmpty { "TaiLieu" }}.pdf")
             }
             .setNegativeButton("Huỷ", null).show()
     }
 
+    /** Tự ghi PDF, nhúng thẳng JPEG để mức nén có tác dụng thật */
     private fun writePdf(uri: Uri) {
-        val pdf = PdfDocument()
-        try {
-            pages.forEachIndexed { i, p ->
-                val b = Scan.render(p, 2200)
-                val h = 595 * b.height / b.width
-                val page = pdf.startPage(PdfDocument.PageInfo.Builder(595, h, i + 1).create())
-                page.canvas.drawBitmap(b, null, Rect(0, 0, 595, h), null)
-                pdf.finishPage(page)
+        val q = levels[level]
+        contentResolver.openOutputStream(uri, "wt")!!.buffered().use { out ->
+            var pos = 0
+            val offsets = sortedMapOf<Int, Int>()
+            fun raw(b: ByteArray) { out.write(b); pos += b.size }
+            fun text(t: String) = raw(t.toByteArray(Charsets.US_ASCII))
+            fun obj(n: Int, body: String, stream: ByteArray? = null) {
+                offsets[n] = pos
+                text("$n 0 obj\n<< $body >>\n")
+                if (stream != null) { text("stream\n"); raw(stream); text("\nendstream\n") }
+                text("endobj\n")
             }
-            contentResolver.openOutputStream(uri, "wt")!!.use { pdf.writeTo(it) }
-        } finally { pdf.close() }
+            text("%PDF-1.4\n")
+            obj(1, "/Type /Catalog /Pages 2 0 R")
+            val kids = pages.indices.joinToString(" ") { "${3 + it * 3} 0 R" }
+            obj(2, "/Type /Pages /Kids [$kids] /Count ${pages.size}")
+            pages.forEachIndexed { i, p ->
+                val n = 3 + i * 3
+                val b = Scan.render(p, q.max)
+                val jpg = ByteArrayOutputStream().also { b.compress(Bitmap.CompressFormat.JPEG, q.jpeg, it) }.toByteArray()
+                val h = 595 * b.height / b.width
+                val draw = "q 595 0 0 $h 0 0 cm /I Do Q".toByteArray()
+                obj(n, "/Type /Page /Parent 2 0 R /MediaBox [0 0 595 $h] /Resources << /XObject << /I ${n + 2} 0 R >> >> /Contents ${n + 1} 0 R")
+                obj(n + 1, "/Length ${draw.size}", draw)
+                obj(n + 2, "/Type /XObject /Subtype /Image /Width ${b.width} /Height ${b.height} /ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter /DCTDecode /Length ${jpg.size}", jpg)
+                b.recycle()
+            }
+            val xref = pos
+            text("xref\n0 ${offsets.size + 1}\n0000000000 65535 f \n")
+            offsets.values.forEach { text("%010d 00000 n \n".format(Locale.US, it)) }
+            text("trailer\n<< /Size ${offsets.size + 1} /Root 1 0 R >>\nstartxref\n$xref\n%%EOF\n")
+        }
     }
 }

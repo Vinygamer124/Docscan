@@ -91,6 +91,17 @@ object Scan {
         Imgproc.cvtColor(rgb, rgba, Imgproc.COLOR_RGB2RGBA)
     }
 
+    /** Xử lý ở độ phân giải cao rồi mới thu nhỏ (INTER_AREA) cho vừa khung, nét chữ không bị vỡ */
+    fun thumb(p: Page, maxW: Int, maxH: Int): Bitmap {
+        val b = render(p, 2200)
+        val s = minOf(1f, maxW.toFloat() / b.width, maxH.toFloat() / b.height)
+        if (s >= 1f) return b
+        val src = Mat(); Utils.bitmapToMat(b, src)
+        val out = Mat()
+        Imgproc.resize(src, out, Size(), s.toDouble(), s.toDouble(), Imgproc.INTER_AREA)
+        return Bitmap.createBitmap(out.cols(), out.rows(), Bitmap.Config.ARGB_8888).also { Utils.matToBitmap(out, it) }
+    }
+
     fun render(p: Page, max: Int): Bitmap {
         val m = warp(load(p.path, max), p.quad)
         if (p.magic) magic(m)
