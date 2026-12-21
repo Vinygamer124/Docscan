@@ -1,0 +1,32 @@
+name: Build and Release
+on:
+  push: { branches: [main] }
+  workflow_dispatch:
+permissions: { contents: write }
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    env:
+      KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+      VERSION_CODE: ${{ github.run_number }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with: { distribution: temurin, java-version: 17 }
+      - uses: gradle/actions/setup-gradle@v4
+        with: { gradle-version: "8.9" }
+      - name: Restore keystore
+        run: echo "${{ secrets.KEYSTORE_B64 }}" | base64 -d > release.jks
+      - name: Download DocAligner model
+        run: |
+          A=app/src/main/assets
+          mkdir -p $A
+          curl -fL --retry 3 -o $A/docaligner.onnx https://huggingface.co/pauldubois98/musicocr-models/resolve/main/docaligner-lcnet100.onnx
+          curl -fL --retry 3 -o $A/LICENSE-DocAligner.txt https://raw.githubusercontent.com/DocsaidLab/DocAligner/main/LICENSE
+          test $(stat -c%s $A/docaligner.onnx) -gt 1000000
+      - run: gradle :app:assembleRelease
+      - name: Release
+        env: { GH_TOKEN: "${{ github.token }}" }
+        run: |
+          cp app/build/outputs/apk/release/app-release.apk DocScan-1.0.$VERSION_CODE.apk
+          gh release create v1.0.$VERSION_CODE DocScan-*.apk --generate-notes --target $GITHUB_SHA
