@@ -16,7 +16,9 @@ jobs:
       - uses: gradle/actions/setup-gradle@v4
         with: { gradle-version: "8.9" }
       - name: Restore keystore
-        run: echo "${{ secrets.KEYSTORE_B64 }}" | base64 -d > release.jks
+        run: |
+          test -n "$KEYSTORE_PASSWORD" || { echo "::error::Thiếu secret chữ ký, hãy chạy push.sh"; exit 1; }
+          echo "${{ secrets.KEYSTORE_B64 }}" | base64 -d > release.jks
       - name: Download DocAligner model
         run: |
           A=app/src/main/assets

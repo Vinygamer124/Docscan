@@ -3,6 +3,7 @@ package com.hiep.docscan
 import android.graphics.*
 import org.opencv.android.Utils
 import org.opencv.core.*
+import org.opencv.core.Point
 import org.opencv.imgproc.Imgproc
 import java.io.File
 import java.io.Serializable
