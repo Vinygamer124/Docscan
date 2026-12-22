@@ -1,13 +1,13 @@
 package com.hiep.docscan
 
 import android.Manifest
-import android.app.Dialog
 import android.content.pm.PackageManager
 import android.content.res.Configuration
 import android.graphics.Bitmap
 import android.net.Uri
 import android.os.Bundle
 import android.view.View
+import android.view.ViewGroup
 import android.widget.*
 import androidx.activity.ComponentActivity
 import androidx.activity.OnBackPressedCallback
@@ -89,18 +89,27 @@ class MainActivity : ComponentActivity() {
         }
     }
 
-    private fun button(t: String, f: () -> Unit) = MaterialButton(this).apply {
-        text = t; setOnClickListener { if (!busy) f() }
+    private fun button(t: String, main: Boolean = false, f: () -> Unit) = MaterialButton(
+        this, null,
+        if (main) com.google.android.material.R.attr.materialButtonStyle
+        else com.google.android.material.R.attr.materialButtonOutlinedStyle
+    ).apply {
+        text = t; isAllCaps = false; maxLines = 1
+        setPadding(dp(8), 0, dp(8), 0); setOnClickListener { if (!busy) f() }
     }
 
-    private fun screen(body: View, vararg buttons: View) {
+    private fun row(vararg v: View) = LinearLayout(this).apply {
+        setPadding(dp(8), 0, dp(8), 0)
+        v.forEach { addView(it, LinearLayout.LayoutParams(0, dp(52), 1f).apply { setMargins(dp(3), 0, dp(3), 0) }) }
+    }
+
+    private fun screen(title: String, body: View, vararg bars: View) {
         val root = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        root.addView(TextView(this).apply {
+            text = title; textSize = 22f; setPadding(dp(20), dp(14), dp(20), dp(10))
+        })
         root.addView(body, LinearLayout.LayoutParams(-1, 0, 1f))
-        buttons.toList().chunked(2).forEach { row ->
-            val l = LinearLayout(this)
-            row.forEach { l.addView(it, LinearLayout.LayoutParams(0, -2, 1f).apply { setMargins(dp(6), 0, dp(6), 0) }) }
-            root.addView(l)
-        }
+        bars.forEach { root.addView(it) }
         statusIcons(dark = resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK != Configuration.UI_MODE_NIGHT_YES)
         insets(root)
         setContentView(root)
@@ -141,50 +150,69 @@ class MainActivity : ComponentActivity() {
     private fun home() {
         cam?.stop(); cam = null
         editing = false
-        val list = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
-        if (pages.isEmpty()) list.addView(TextView(this).apply {
-            text = "Chưa có trang nào.\nChụp hoặc chọn ảnh để bắt đầu."; textSize = 18f; setPadding(dp(24), dp(48), dp(24), 0)
-        })
+        val grid = GridLayout(this).apply { columnCount = 2; setPadding(dp(8), 0, dp(8), 0) }
+        val cell = (resources.displayMetrics.widthPixels - dp(16)) / 2
         pages.forEachIndexed { i, p ->
-            val img = ImageView(this).apply { adjustViewBounds = true; setPadding(dp(16), dp(8), dp(16), dp(8)); setOnClickListener { if (!busy) edit(p) } }
-            list.addView(img, -1, dp(240))
-            list.addView(button("Xoá trang ${i + 1}") { pages.remove(p); File(p.path).delete(); home() })
+            val img = ImageView(this).apply { scaleType = ImageView.ScaleType.FIT_CENTER }
+            val item = LinearLayout(this).apply {
+                orientation = LinearLayout.VERTICAL; setPadding(dp(8), dp(8), dp(8), dp(8))
+                addView(img, -1, dp(210))
+                addView(TextView(context).apply { text = "Trang ${i + 1}"; gravity = android.view.Gravity.CENTER })
+                setOnClickListener { if (!busy) review(p) }
+                setOnLongClickListener { if (!busy) pageMenu(p); true }
+            }
+            grid.addView(item, ViewGroup.LayoutParams(cell, -2))
             thumbs.execute {
-                runCatching { Scan.thumb(p, resources.displayMetrics.widthPixels - dp(32), dp(224)) }
-                    .onSuccess { runOnUiThread { img.setImageBitmap(it) } }
+                runCatching { Scan.thumb(p, cell, dp(210)) }.onSuccess { runOnUiThread { img.setImageBitmap(it) } }
             }
         }
-        screen(ScrollView(this).apply { addView(list) },
-            button("Chụp") { capture() },
-            button("Thư viện") { gallery.launch(PickVisualMediaRequest(PickVisualMedia.ImageOnly)) },
-            button("Xuất PDF") { if (pages.isEmpty()) toast("Chưa có trang") else askName() })
+        val body: View = if (pages.isEmpty()) TextView(this).apply {
+            text = "Chưa có trang nào\nBấm “Chụp” để quét trang đầu tiên"
+            textSize = 17f; gravity = android.view.Gravity.CENTER
+        } else ScrollView(this).apply { addView(grid) }
+        screen(if (pages.isEmpty()) "DocScan" else "DocScan · ${pages.size} trang", body,
+            row(button("Nhập ảnh") { gallery.launch(PickVisualMediaRequest(PickVisualMedia.ImageOnly)) },
+                button("Chụp", true) { capture() },
+                button("Xuất PDF") { if (pages.isEmpty()) toast("Chưa có trang") else askName() }))
     }
 
-    private fun add(path: String) = work({ Page(path, Scan.detect(Scan.load(path, 1600))) }) { pages.add(it); edit(it) }
-
-    private fun edit(p: Page) = work({ Scan.load(p.path, 1600) }) { original ->
-        editing = true
-        val crop = CropView(this).apply { image = original; quad = p.quad.clone() }
-        fun preview() {
-            p.quad = crop.quad.clone()
-            work({ Scan.render(p, 2200) }) { b: Bitmap ->
-                Dialog(this, android.R.style.Theme_Black_NoTitleBar_Fullscreen).apply {
-                    setContentView(ZoomView(context, b)); show()
+    /** Giữ lâu một trang: đổi thứ tự hoặc xoá */
+    private fun pageMenu(p: Page) {
+        val i = pages.indexOf(p)
+        MaterialAlertDialogBuilder(this).setTitle("Trang ${i + 1}")
+            .setItems(arrayOf("Chuyển lên trước", "Chuyển ra sau", "Xoá trang")) { _, w ->
+                if (w == 2) { pages.remove(p); File(p.path).delete() }
+                else {
+                    val j = if (w == 0) i - 1 else i + 1
+                    if (j in pages.indices) java.util.Collections.swap(pages, i, j)
                 }
-            }
-        }
-        lateinit var magic: MaterialButton
-        fun label() = if (p.magic) "Magic Pro: BẬT" else "Magic Pro: TẮT"
-        magic = button(label()) { p.magic = !p.magic; magic.text = label(); preview() }
-        lateinit var fill: MaterialButton
-        fun fillLabel() = if (p.fill) "Lấp nền trắng: BẬT" else "Lấp nền trắng: TẮT"
-        fill = button(fillLabel()) { p.fill = !p.fill; fill.text = fillLabel(); preview() }
-        screen(crop, magic, fill,
-            button("Xoay 90°") { p.rot = (p.rot + 90) % 360; preview() },
-            button("Tự nhận khung") { work({ Scan.detect(original) }) { crop.quad = it } },
-            button("Toàn ảnh") { crop.quad = Scan.FULL },
-            button("Xem trước") { preview() },
-            button("Xong") { p.quad = crop.quad.clone(); home() })
+                home()
+            }.show()
+    }
+
+    private fun add(path: String) = work({ Page(path, Scan.detect(Scan.load(path, 1600))) }) { pages.add(it); crop(it) }
+
+    /** Bước 1: chỉnh khung */
+    private fun crop(p: Page): Unit = work({ Scan.load(p.path, 1600) }) { original ->
+        editing = true
+        val view = CropView(this).apply { image = original; quad = p.quad.clone() }
+        screen("Chỉnh khung", view,
+            row(button("Tự nhận") { work({ Scan.detect(original) }) { view.quad = it } },
+                button("Toàn ảnh") { view.quad = Scan.FULL },
+                button("Tiếp tục", true) { p.quad = view.quad.clone(); review(p) }))
+    }
+
+    /** Bước 2: xem kết quả ngay, chọn bộ lọc */
+    private fun review(p: Page): Unit = work({ Scan.render(p, 1800) }) { b: Bitmap ->
+        editing = true
+        val names = listOf("Gốc", "Magic Pro", "Xám", "Đen trắng")
+        val filters = names.mapIndexed { i, n -> button(n, p.filter == i) { p.filter = i; review(p) } }
+        screen("Trang ${pages.indexOf(p) + 1}", ZoomView(this, b),
+            row(*filters.toTypedArray()),
+            row(button("Khung") { crop(p) },
+                button("Xoay") { p.rot = (p.rot + 90) % 360; review(p) },
+                button(if (p.fill) "Nền trắng ✓" else "Nền trắng") { p.fill = !p.fill; review(p) },
+                button("Xong", true) { home() }))
     }
 
     private fun askName() {

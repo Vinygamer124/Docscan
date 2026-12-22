@@ -10,8 +10,13 @@ import java.io.Serializable
 import kotlin.math.*
 
 /** quad: TL,TR,BR,BL theo toạ độ chuẩn hoá 0..1 */
-data class Page(val path: String, var quad: FloatArray, var rot: Int = 0, var magic: Boolean = true,
+data class Page(val path: String, var quad: FloatArray, var rot: Int = 0, var filter: Int = MAGIC,
                 var fill: Boolean = true) : Serializable
+
+const val ORIGINAL = 0
+const val MAGIC = 1
+const val GRAY = 2
+const val BW = 3
 
 object Scan {
     val FULL get() = floatArrayOf(0f, 0f, 1f, 0f, 1f, 1f, 0f, 1f)
@@ -116,30 +121,70 @@ object Scan {
         return out
     }
 
-    /** Magic Pro: khử bóng (chia cho nền), tăng tương phản, làm nét */
-    private fun magic(rgba: Mat) {
-        val rgb = Mat(); Imgproc.cvtColor(rgba, rgb, Imgproc.COLOR_RGBA2RGB)
-        val ch = ArrayList<Mat>(); Core.split(rgb, ch)
-        val s = min(1.0, 500.0 / maxOf(rgb.cols(), rgb.rows()))
-        for (c in ch) {
-            val bg = Mat()
-            Imgproc.resize(c, bg, Size(), s, s, Imgproc.INTER_AREA)
-            Imgproc.dilate(bg, bg, Mat.ones(7, 7, CvType.CV_8U))
-            Imgproc.medianBlur(bg, bg, 21)
-            Imgproc.resize(bg, bg, c.size())
-            Core.divide(c, bg, c, 255.0)
-            c.convertTo(c, -1, 1.35, -77.0) // đen đậm hơn, nền trắng
+    /** Chia cho nền ước lượng: giấy thành trắng đều, mất bóng đổ và ám màu */
+    private fun flatten(c: Mat) {
+        val s = min(1.0, 600.0 / maxOf(c.cols(), c.rows()))
+        val bg = Mat()
+        Imgproc.resize(c, bg, Size(), s, s, Imgproc.INTER_AREA)
+        Imgproc.morphologyEx(bg, bg, Imgproc.MORPH_CLOSE,
+            Imgproc.getStructuringElement(Imgproc.MORPH_ELLIPSE, Size(15.0, 15.0)))
+        Imgproc.medianBlur(bg, bg, 21)
+        Imgproc.GaussianBlur(bg, bg, Size(0.0, 0.0), 5.0)
+        // sàn nền: mảng tối lớn (ảnh, ô đậm) không bị tẩy trắng
+        Core.max(bg, Scalar(Core.mean(bg).`val`[0] * 0.55), bg)
+        Imgproc.resize(bg, bg, c.size())
+        Core.divide(c, bg, c, 255.0)
+        bg.release()
+    }
+
+    /** Đường cong chữ S: dưới lo thành đen, trên hi thành trắng, ở giữa chuyển mượt */
+    private fun curve(m: Mat, lo: Double, hi: Double) {
+        val lut = Mat(1, 256, CvType.CV_8U)
+        for (i in 0..255) {
+            val t = ((i - lo) / (hi - lo)).coerceIn(0.0, 1.0)
+            lut.put(0, i, byteArrayOf((255 * (0.5 * t + 0.5 * t * t * (3 - 2 * t))).toInt().toByte()))
         }
-        Core.merge(ch, rgb)
-        val blur = Mat()
-        Imgproc.GaussianBlur(rgb, blur, Size(0.0, 0.0), 2.0)
-        Core.addWeighted(rgb, 1.5, blur, -0.5, 0.0, rgb)
-        Imgproc.cvtColor(rgb, rgba, Imgproc.COLOR_RGB2RGBA)
+        Core.LUT(m, lut, m)
+        lut.release()
+    }
+
+    private fun filter(rgba: Mat, mode: Int) {
+        if (mode == ORIGINAL) return
+        val out = Mat()
+        if (mode == MAGIC) {
+            Imgproc.cvtColor(rgba, out, Imgproc.COLOR_RGBA2RGB)
+            val ch = ArrayList<Mat>(); Core.split(out, ch)
+            ch.forEach { flatten(it) }
+            Core.merge(ch, out)
+            curve(out, 60.0, 232.0)
+            // tăng màu cho con dấu, chữ ký, highlight
+            val g = Mat(); Imgproc.cvtColor(out, g, Imgproc.COLOR_RGB2GRAY)
+            Imgproc.cvtColor(g, g, Imgproc.COLOR_GRAY2RGB)
+            Core.addWeighted(out, 1.3, g, -0.3, 0.0, out)
+            g.release()
+        } else {
+            Imgproc.cvtColor(rgba, out, Imgproc.COLOR_RGBA2GRAY)
+            flatten(out)
+            if (mode == GRAY) curve(out, 50.0, 235.0)
+            else {
+                val k = (maxOf(out.cols(), out.rows()) / 60) or 1
+                Imgproc.adaptiveThreshold(out, out, 255.0, Imgproc.ADAPTIVE_THRESH_GAUSSIAN_C,
+                    Imgproc.THRESH_BINARY, k.coerceAtLeast(15), 14.0)
+            }
+        }
+        if (mode != BW) {   // làm nét nhẹ, bán kính theo độ phân giải
+            val blur = Mat()
+            Imgproc.GaussianBlur(out, blur, Size(0.0, 0.0), maxOf(out.cols(), out.rows()) / 1600.0)
+            Core.addWeighted(out, 1.6, blur, -0.6, 0.0, out)
+            blur.release()
+        }
+        Imgproc.cvtColor(out, rgba, if (mode == MAGIC) Imgproc.COLOR_RGB2RGBA else Imgproc.COLOR_GRAY2RGBA)
+        out.release()
     }
 
     /** Xử lý ở độ phân giải cao rồi mới thu nhỏ (INTER_AREA) cho vừa khung, nét chữ không bị vỡ */
     fun thumb(p: Page, maxW: Int, maxH: Int): Bitmap {
-        val b = render(p, 2200)
+        val b = render(p, 1400)
         val s = minOf(1f, maxW.toFloat() / b.width, maxH.toFloat() / b.height)
         if (s >= 1f) return b
         val src = Mat(); Utils.bitmapToMat(b, src)
@@ -151,7 +196,7 @@ object Scan {
     fun render(p: Page, max: Int): Bitmap {
         val m = warp(load(p.path, max), p.quad)
         val outside = if (p.fill) outsideMask(m) else null  // tính trước Magic, tô trắng sau cùng
-        if (p.magic) magic(m)
+        filter(m, p.filter)
         outside?.let { m.setTo(Scalar(255.0, 255.0, 255.0, 255.0), it) }
         if (p.rot != 0) Core.rotate(m, m, p.rot / 90 - 1)
         return Bitmap.createBitmap(m.cols(), m.rows(), Bitmap.Config.ARGB_8888).also { Utils.matToBitmap(m, it) }
