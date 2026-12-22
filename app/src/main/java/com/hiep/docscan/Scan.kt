@@ -165,15 +165,46 @@ object Scan {
         return reg
     }
 
-    private fun warp(b: Bitmap, q: FloatArray): Mat {
+    /**
+     * Tỉ lệ rộng/cao THẬT của tờ giấy (Zhang & He): cạnh trong ảnh bị phối cảnh co ngắn nên không dùng trực tiếp được.
+     * p: TL,TR,BR,BL theo pixel.
+     */
+    private fun aspect(p: List<Point>, w: Double, h: Double): Double {
+        fun v(i: Int) = doubleArrayOf(p[i].x - w / 2, p[i].y - h / 2, 1.0)
+        fun cross(a: DoubleArray, b: DoubleArray) = doubleArrayOf(
+            a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0])
+        fun dot(a: DoubleArray, b: DoubleArray) = a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+        val m1 = v(0); val m2 = v(1); val m3 = v(3); val m4 = v(2)
+        val k2 = dot(cross(m1, m4), m3) / dot(cross(m2, m4), m3)
+        val k3 = dot(cross(m1, m4), m2) / dot(cross(m3, m4), m2)
+        val n2 = DoubleArray(3) { k2 * m2[it] - m1[it] }
+        val n3 = DoubleArray(3) { k3 * m3[it] - m1[it] }
+        val long = maxOf(w, h)
+        var f = sqrt(-(n2[0] * n3[0] + n2[1] * n3[1]) / (n2[2] * n3[2]))
+        if (!(f > 0.6 * long && f < 1.3 * long)) f = 0.8 * long   // không suy được (NaN): tiêu cự điện thoại điển hình
+        fun len(n: DoubleArray) = sqrt((n[0] * n[0] + n[1] * n[1]) / (f * f) + n[2] * n[2])
+        return len(n2) / len(n3)
+    }
+
+    private fun warp(b: Bitmap, q: FloatArray, max: Int): Mat {
         val p = List(4) { Point(q[it * 2] * b.width.toDouble(), q[it * 2 + 1] * b.height.toDouble()) }
         fun d(a: Int, c: Int) = hypot(p[a].x - p[c].x, p[a].y - p[c].y)
-        val w = maxOf(d(0, 1), d(3, 2), 16.0); val h = maxOf(d(0, 3), d(1, 2), 16.0)
+        val ew = maxOf(d(0, 1), d(3, 2), 16.0); val eh = maxOf(d(0, 3), d(1, 2), 16.0)
+        var r = ew / eh
+        if (!q.contentEquals(FULL)) {
+            aspect(p, b.width.toDouble(), b.height.toDouble()).let { if (it.isFinite() && it > 0.2 && it < 5) r = it }
+            // gần khổ A4 thì ép đúng A4
+            for (a4 in doubleArrayOf(0.7071, 1.4142)) if (abs(r / a4 - 1) < 0.04) r = a4
+        }
+        val long = minOf(max.toDouble(), maxOf(ew, eh) * 1.3)
+        val w = if (r < 1) long * r else long
+        val h = if (r < 1) long else long / r
         val src = Mat(); Utils.bitmapToMat(b, src)
         val m = Imgproc.getPerspectiveTransform(MatOfPoint2f(*p.toTypedArray()),
             MatOfPoint2f(Point(0.0, 0.0), Point(w, 0.0), Point(w, h), Point(0.0, h)))
         val out = Mat()
-        Imgproc.warpPerspective(src, out, m, Size(w, h))
+        Imgproc.warpPerspective(src, out, m, Size(w, h), Imgproc.INTER_CUBIC)
+        src.release()
         return out
     }
 
@@ -275,9 +306,9 @@ object Scan {
         Imgproc.GaussianBlur(sat, sat, Size(0.0, 0.0), 1.0)
 
         // chỉ giữ nét quanh lõi đậm hoặc có màu (bút xanh, dấu đỏ); vệt gấp, chữ hằn mặt sau -> trắng
-        val dark = Mat(); Core.compare(l, Scalar(0.75), dark, Core.CMP_LT)
-        val color = Mat(); Core.compare(sat, Scalar(0.13), color, Core.CMP_GT)
-        val faint = Mat(); Core.compare(l, Scalar(0.9), faint, Core.CMP_LT)
+        val dark = Mat(); Core.compare(l, Scalar(0.84), dark, Core.CMP_LT)
+        val color = Mat(); Core.compare(sat, Scalar(0.08), color, Core.CMP_GT)
+        val faint = Mat(); Core.compare(l, Scalar(0.93), faint, Core.CMP_LT)
         Core.bitwise_and(color, faint, color)
         Core.bitwise_or(dark, color, dark)
         Imgproc.dilate(dark, dark, Mat.ones(5, 5, CvType.CV_8U))
@@ -349,7 +380,7 @@ object Scan {
     }
 
     fun render(p: Page, max: Int): Bitmap {
-        val m = warp(load(p.path, max), p.quad)
+        val m = warp(load(p.path, minOf(max * 2, 4096)), p.quad, max)   // nạp ảnh lớn để giấy sau cắt vẫn nét
         if (p.filter != ORIGINAL) Dewarp.apply(m)
         val outside = if (p.fill) outsideMask(m) else null  // tính trước Magic, tô trắng sau cùng
         filter(m, p.filter)
