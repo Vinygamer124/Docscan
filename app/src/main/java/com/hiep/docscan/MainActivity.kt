@@ -31,6 +31,7 @@ class MainActivity : ComponentActivity() {
     private var pages = ArrayList<Page>()
     private var shot: String? = null
     private var busy = false
+    private var replacing: Page? = null
     private var editing = false
     private var cam: CameraScreen? = null
     private var level = 1
@@ -60,6 +61,7 @@ class MainActivity : ComponentActivity() {
         super.onCreate(s)
         check(OpenCVLoader.initLocal())
         Ai.init(applicationContext)
+        Enhance.init(applicationContext)
         @Suppress("DEPRECATION", "UNCHECKED_CAST")
         (s?.getSerializable("pages") as? ArrayList<Page>)?.let { pages = it }
         shot = s?.getString("shot")
@@ -125,7 +127,9 @@ class MainActivity : ComponentActivity() {
         isAppearanceLightStatusBars = dark; isAppearanceLightNavigationBars = dark
     }
 
-    private fun capture() {
+    private fun capture() { replacing = null; openCameraChecked() }
+
+    private fun openCameraChecked() {
         if (ContextCompat.checkSelfPermission(this, Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED) openCamera()
         else camPerm.launch(Manifest.permission.CAMERA)
     }
@@ -171,7 +175,7 @@ class MainActivity : ComponentActivity() {
             textSize = 17f; gravity = android.view.Gravity.CENTER
         } else ScrollView(this).apply { addView(grid) }
         screen(if (pages.isEmpty()) "DocScan" else "DocScan · ${pages.size} trang", body,
-            row(button("Nhập ảnh") { gallery.launch(PickVisualMediaRequest(PickVisualMedia.ImageOnly)) },
+            row(button("Nhập ảnh") { replacing = null; gallery.launch(PickVisualMediaRequest(PickVisualMedia.ImageOnly)) },
                 button("Chụp", true) { capture() },
                 button("Xuất PDF") { if (pages.isEmpty()) toast("Chưa có trang") else askName() }))
     }
@@ -190,7 +194,55 @@ class MainActivity : ComponentActivity() {
             }.show()
     }
 
-    private fun add(path: String) = work({ Page(path, Scan.detect(Scan.load(path, 1600))) }) { pages.add(it); crop(it) }
+    private fun add(path: String) = work({ Page(path, Scan.detect(Scan.load(path, 1600))) }) {
+        val i = replacing?.let { old -> pages.indexOf(old) } ?: -1
+        if (i >= 0) { File(pages[i].path).delete(); pages[i] = it } else pages.add(it)
+        replacing = null
+        crop(it)
+    }
+
+    private fun discard(p: Page) {
+        MaterialAlertDialogBuilder(this).setTitle("Bỏ trang này?")
+            .setPositiveButton("Bỏ") { _, _ -> pages.remove(p); File(p.path).delete(); home() }
+            .setNegativeButton("Giữ lại", null).show()
+    }
+
+    private fun chooseModel(p: Page) {
+        val have = Enhance.installed()
+        val get = Enhance.presets.filter { it.url.substringAfterLast('/') !in have }
+        val items = have.map { (if (it == Enhance.selected) "✓ " else "") + it } +
+            get.map { "Tải: ${it.label}" } + "Tải từ link Hugging Face…"
+        MaterialAlertDialogBuilder(this).setTitle("Model cải thiện")
+            .setItems(items.toTypedArray()) { _, i ->
+                when {
+                    i < have.size -> { Enhance.selected = have[i]; p.filter = AI; review(p) }
+                    i < have.size + get.size -> get[i - have.size].let { download(p, it.url, it.sha) }
+                    else -> {
+                        val input = EditText(this).apply { hint = "https://huggingface.co/…/model.onnx"; setSingleLine() }
+                        MaterialAlertDialogBuilder(this).setTitle("Link model (ảnh → ảnh)").setView(input)
+                            .setPositiveButton("Tải") { _, _ -> download(p, input.text.toString(), null) }
+                            .setNegativeButton("Huỷ", null).show()
+                    }
+                }
+            }.show()
+    }
+
+    private fun download(p: Page, url: String, sha: String?) {
+        if (busy) return
+        val text = TextView(this).apply { text = "Đang tải…"; setPadding(dp(24), dp(24), dp(24), dp(24)) }
+        val box = MaterialAlertDialogBuilder(this).setView(text).setCancelable(false).show()
+        busy = true
+        thread {
+            var last = -1
+            val res = runCatching { Enhance.install(url, sha) { pc ->
+                if (pc != last) { last = pc; runOnUiThread { text.text = "Đang tải… $pc%" } }
+            } }
+            runOnUiThread {
+                busy = false; box.dismiss()
+                res.onSuccess { p.filter = AI; review(p) }.onFailure { toast("Lỗi: ${it.message}") }
+            }
+        }
+    }
 
     /** Bước 1: chỉnh khung */
     private fun crop(p: Page): Unit = work({ Scan.load(p.path, 1600) }) { original ->
@@ -199,7 +251,9 @@ class MainActivity : ComponentActivity() {
         screen("Chỉnh khung", view,
             row(button("Tự nhận") { work({ Scan.detect(original) }) { view.quad = it } },
                 button("Toàn ảnh") { view.quad = Scan.FULL },
-                button("Tiếp tục", true) { p.quad = view.quad.clone(); review(p) }))
+                button("Tiếp tục", true) { p.quad = view.quad.clone(); review(p) }),
+            row(button("Bỏ") { discard(p) },
+                button("Chụp lại") { replacing = p; openCameraChecked() }))
     }
 
     /** Bước 2: xem kết quả ngay, chọn bộ lọc */
@@ -212,7 +266,11 @@ class MainActivity : ComponentActivity() {
             row(button("Khung") { crop(p) },
                 button("Xoay") { p.rot = (p.rot + 90) % 360; review(p) },
                 button(if (p.fill) "Nền trắng ✓" else "Nền trắng") { p.fill = !p.fill; review(p) },
-                button("Xong", true) { home() }))
+                button("Xong", true) { home() }),
+            row(button("Tỉ lệ: " + listOf("Tự", "1:√2", "√2:1")[p.ratio]) { p.ratio = (p.ratio + 1) % 3; review(p) },
+                button("AI", p.filter == AI) {
+                    if (p.filter == AI || Enhance.selected == null) chooseModel(p) else { p.filter = AI; review(p) }
+                }))
     }
 
     private fun askName() {

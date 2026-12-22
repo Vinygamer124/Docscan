@@ -11,12 +11,13 @@ import kotlin.math.*
 
 /** quad: TL,TR,BR,BL theo toạ độ chuẩn hoá 0..1 */
 data class Page(val path: String, var quad: FloatArray, var rot: Int = 0, var filter: Int = MAGIC,
-                var fill: Boolean = true) : Serializable
+                var fill: Boolean = true, var ratio: Int = 0) : Serializable
 
 const val ORIGINAL = 0
 const val MAGIC = 1
 const val GRAY = 2
 const val BW = 3
+const val AI = 4
 
 object Scan {
     val FULL get() = floatArrayOf(0f, 0f, 1f, 0f, 1f, 1f, 0f, 1f)
@@ -129,39 +130,45 @@ object Scan {
     }
 
     /**
-     * Lấp nền: vùng không phải giấy trắng (bàn, tay, bóng ở rìa) nối liền với mép ảnh sẽ được tô trắng.
-     * Chữ/hình bên trong giấy được giữ nguyên. Trả null khi không chắc chắn (không có nền, hoặc nền chiếm quá nhiều).
+     * Lấp nền: chỉ tô trắng vật KHÁC MÀU GIẤY (bàn, tay) nằm trong viền 8% và nối với mép.
+     * So màu a,b của Lab, bỏ qua độ sáng, nên bóng đổ trên giấy không bị coi là nền.
      */
     private fun outsideMask(rgba: Mat): Mat? {
         val s = min(1.0, 400.0 / maxOf(rgba.cols(), rgba.rows()))
-        val v = Mat(); Imgproc.resize(rgba, v, Size(), s, s, Imgproc.INTER_AREA)
-        Imgproc.cvtColor(v, v, Imgproc.COLOR_RGBA2GRAY)
-        // đóng (closing) xoá chữ tối trên giấy, chỉ còn độ sáng của giấy so với nền
-        val k = (maxOf(v.cols(), v.rows()) * 0.05).toInt().coerceAtLeast(5) or 1
-        Imgproc.morphologyEx(v, v, Imgproc.MORPH_CLOSE,
-            Imgproc.getStructuringElement(Imgproc.MORPH_ELLIPSE, Size(k.toDouble(), k.toDouble())))
-        Imgproc.GaussianBlur(v, v, Size(5.0, 5.0), 0.0)
-        val paper = Mat()
-        Imgproc.threshold(v, paper, 0.0, 255.0, Imgproc.THRESH_BINARY or Imgproc.THRESH_OTSU)
-        val out = Mat(); Core.bitwise_not(paper, out)
-        // giấy và nền phải khác sáng rõ rệt, nếu không thì ảnh chỉ có giấy
-        if (Core.mean(v, paper).`val`[0] - Core.mean(v, out).`val`[0] < 40) return null
-        // chỉ lấy phần "không phải giấy" nối liền với mép ảnh (khung 1px trắng giúp floodFill đi hết 4 cạnh)
-        val pad = Mat(); Core.copyMakeBorder(out, pad, 1, 1, 1, 1, Core.BORDER_CONSTANT, Scalar(255.0))
+        val lab = Mat(); Imgproc.resize(rgba, lab, Size(), s, s, Imgproc.INTER_AREA)
+        Imgproc.cvtColor(lab, lab, Imgproc.COLOR_RGBA2RGB)
+        Imgproc.cvtColor(lab, lab, Imgproc.COLOR_RGB2Lab)
+        val w = lab.cols(); val h = lab.rows()
+        val px = ByteArray(w * h * 3); lab.get(0, 0, px)
+        lab.release()
+        fun v(i: Int) = px[i].toInt() and 255
+
+        // màu giấy: trung vị a,b của nửa sáng hơn ở giữa trang
+        val center = ArrayList<Int>()
+        for (y in h / 4 until h * 3 / 4) for (x in w / 4 until w * 3 / 4) center.add((y * w + x) * 3)
+        if (center.isEmpty()) return null
+        val mid = center.map { v(it) }.sorted()[center.size / 2]
+        val paper = center.filter { v(it) >= mid }
+        val pa = paper.map { v(it + 1) }.sorted()[paper.size / 2]
+        val pb = paper.map { v(it + 2) }.sorted()[paper.size / 2]
+
+        val diff = ByteArray(w * h) { i ->
+            if (abs(v(i * 3 + 1) - pa) + abs(v(i * 3 + 2) - pb) > 14) -1 else 0
+        }
+        val d = Mat(h, w, CvType.CV_8U); d.put(0, 0, diff)
+        Imgproc.morphologyEx(d, d, Imgproc.MORPH_OPEN, Mat.ones(5, 5, CvType.CV_8U))   // bỏ nét bút màu
+        val bx = (maxOf(w, h) * 0.08).toInt()
+        if (w <= 2 * bx || h <= 2 * bx) return null
+        d.submat(bx, h - bx, bx, w - bx).setTo(Scalar(0.0))
+        val pad = Mat(); Core.copyMakeBorder(d, pad, 1, 1, 1, 1, Core.BORDER_CONSTANT, Scalar(255.0))
         Imgproc.floodFill(pad, Mat.zeros(pad.rows() + 2, pad.cols() + 2, CvType.CV_8U), Point(0.0, 0.0), Scalar(128.0))
         val reg = Mat()
         Core.inRange(pad.submat(1, pad.rows() - 1, 1, pad.cols() - 1), Scalar(128.0), Scalar(128.0), reg)
-        // nền chỉ có ở rìa: không đụng vào 25% giữa mỗi cạnh
-        val band = Mat(reg.size(), CvType.CV_8U, Scalar(255.0))
-        val ix = reg.cols() / 4.0; val iy = reg.rows() / 4.0
-        Imgproc.rectangle(band, Point(ix, iy), Point(reg.cols() - ix - 1, reg.rows() - iy - 1), Scalar(0.0), -1)
-        Core.bitwise_and(reg, band, reg)
-        val frac = Core.countNonZero(reg).toDouble() / reg.total()
-        if (frac == 0.0 || frac > 0.6) return null
-        Imgproc.dilate(reg, reg, Mat.ones(5, 5, CvType.CV_8U))   // ăn vào viền bóng mờ sát mép giấy
-        Imgproc.GaussianBlur(reg, reg, Size(5.0, 5.0), 0.0)
+        d.release(); pad.release()
+        if (Core.countNonZero(reg) == 0) return null
+        Imgproc.dilate(reg, reg, Mat.ones(3, 3, CvType.CV_8U))
         Imgproc.resize(reg, reg, rgba.size(), 0.0, 0.0, Imgproc.INTER_LINEAR)
-        Imgproc.threshold(reg, reg, 127.0, 255.0, Imgproc.THRESH_BINARY)  // mép mượt ở độ phân giải đầy đủ
+        Imgproc.threshold(reg, reg, 127.0, 255.0, Imgproc.THRESH_BINARY)
         return reg
     }
 
@@ -186,7 +193,7 @@ object Scan {
         return len(n2) / len(n3)
     }
 
-    private fun warp(b: Bitmap, q: FloatArray, max: Int): Mat {
+    private fun warp(b: Bitmap, q: FloatArray, max: Int, fixed: Double?): Mat {
         val p = List(4) { Point(q[it * 2] * b.width.toDouble(), q[it * 2 + 1] * b.height.toDouble()) }
         fun d(a: Int, c: Int) = hypot(p[a].x - p[c].x, p[a].y - p[c].y)
         val ew = maxOf(d(0, 1), d(3, 2), 16.0); val eh = maxOf(d(0, 3), d(1, 2), 16.0)
@@ -196,6 +203,7 @@ object Scan {
             // gần khổ A4 thì ép đúng A4
             for (a4 in doubleArrayOf(0.7071, 1.4142)) if (abs(r / a4 - 1) < 0.04) r = a4
         }
+        fixed?.let { r = it }
         val long = minOf(max.toDouble(), maxOf(ew, eh) * 1.3)
         val w = if (r < 1) long * r else long
         val h = if (r < 1) long else long / r
@@ -370,7 +378,7 @@ object Scan {
 
     /** Xử lý ở độ phân giải cao rồi mới thu nhỏ (INTER_AREA) cho vừa khung, nét chữ không bị vỡ */
     fun thumb(p: Page, maxW: Int, maxH: Int): Bitmap {
-        val b = render(p, 1400)
+        val b = render(p, 1400, ai = false)
         val s = minOf(1f, maxW.toFloat() / b.width, maxH.toFloat() / b.height)
         if (s >= 1f) return b
         val src = Mat(); Utils.bitmapToMat(b, src)
@@ -379,11 +387,17 @@ object Scan {
         return Bitmap.createBitmap(out.cols(), out.rows(), Bitmap.Config.ARGB_8888).also { Utils.matToBitmap(out, it) }
     }
 
-    fun render(p: Page, max: Int): Bitmap {
-        val m = warp(load(p.path, minOf(max * 2, 4096)), p.quad, max)   // nạp ảnh lớn để giấy sau cắt vẫn nét
+    fun render(p: Page, max: Int, ai: Boolean = true): Bitmap {
+        // tỉ lệ cố định tính theo trang SAU khi xoay
+        val fixed = if (p.ratio == 0) null else if ((p.ratio == 1) == (p.rot % 180 == 0)) 0.7071 else 1.4142
+        val m = warp(load(p.path, minOf(max * 2, 4096)), p.quad, max, fixed)   // nạp ảnh lớn để giấy sau cắt vẫn nét
         if (p.filter != ORIGINAL) Dewarp.apply(m)
         val outside = if (p.fill) outsideMask(m) else null  // tính trước Magic, tô trắng sau cùng
-        filter(m, p.filter)
+        if (p.filter == AI) {
+            // thumbnail hoặc chưa cài model: dùng Magic cho nhanh
+            val used = ai && Enhance.apply(m)
+            if (!used || !Enhance.binary) filter(m, MAGIC)
+        } else filter(m, p.filter)
         outside?.let { m.setTo(Scalar(255.0, 255.0, 255.0, 255.0), it) }
         if (p.fill && p.filter != ORIGINAL) cleanEdges(m)
         if (p.rot != 0) Core.rotate(m, m, p.rot / 90 - 1)
