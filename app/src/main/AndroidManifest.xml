@@ -1,4 +1,6 @@
 <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+  <uses-permission android:name="android.permission.CAMERA"/>
+  <uses-feature android:name="android.hardware.camera.any" android:required="false"/>
   <application android:label="DocScan" android:icon="@mipmap/ic_launcher"
       android:theme="@style/Theme.Material3.DayNight.NoActionBar" android:largeHeap="true">
     <activity android:name=".MainActivity" android:exported="true"

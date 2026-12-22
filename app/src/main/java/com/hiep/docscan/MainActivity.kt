@@ -1,6 +1,9 @@
 package com.hiep.docscan
 
+import android.Manifest
 import android.app.Dialog
+import android.content.pm.PackageManager
+import android.content.res.Configuration
 import android.graphics.Bitmap
 import android.net.Uri
 import android.os.Bundle
@@ -10,7 +13,9 @@ import androidx.activity.ComponentActivity
 import androidx.activity.OnBackPressedCallback
 import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts.*
+import androidx.core.content.ContextCompat
 import androidx.core.content.FileProvider
+import androidx.core.view.WindowCompat
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowInsetsCompat
 import com.google.android.material.button.MaterialButton
@@ -27,6 +32,7 @@ class MainActivity : ComponentActivity() {
     private var shot: String? = null
     private var busy = false
     private var editing = false
+    private var cam: CameraScreen? = null
     private var level = 1
     private val thumbs = Executors.newSingleThreadExecutor() // lần lượt từng trang, tránh hết RAM
 
@@ -36,6 +42,9 @@ class MainActivity : ComponentActivity() {
         Level("Vừa", 1600, 70), Level("Nhỏ (dễ gửi)", 1200, 55))
 
     private val camera = registerForActivityResult(TakePicture()) { ok -> if (ok) shot?.let { add(it) } }
+    private val camPerm = registerForActivityResult(RequestPermission()) { ok ->
+        if (ok) openCamera() else toast("Cần cấp quyền camera để chụp")
+    }
     private val gallery = registerForActivityResult(PickVisualMedia()) { uri: Uri? ->
         if (uri != null) work({
             val f = newFile()
@@ -55,7 +64,7 @@ class MainActivity : ComponentActivity() {
         (s?.getSerializable("pages") as? ArrayList<Page>)?.let { pages = it }
         shot = s?.getString("shot")
         onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
-            override fun handleOnBackPressed() { if (editing) home() else finish() }
+            override fun handleOnBackPressed() { if (editing || cam != null) home() else finish() }
         })
         home()
     }
@@ -92,14 +101,45 @@ class MainActivity : ComponentActivity() {
             row.forEach { l.addView(it, LinearLayout.LayoutParams(0, -2, 1f).apply { setMargins(dp(6), 0, dp(6), 0) }) }
             root.addView(l)
         }
-        ViewCompat.setOnApplyWindowInsetsListener(root) { v, i ->
-            val b = i.getInsets(WindowInsetsCompat.Type.systemBars())
-            v.setPadding(b.left, b.top, b.right, b.bottom); i
-        }
+        statusIcons(dark = resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK != Configuration.UI_MODE_NIGHT_YES)
+        insets(root)
         setContentView(root)
     }
 
+    private fun insets(root: View) = ViewCompat.setOnApplyWindowInsetsListener(root) { v, i ->
+        val b = i.getInsets(WindowInsetsCompat.Type.systemBars())
+        v.setPadding(b.left, b.top, b.right, b.bottom); i
+    }
+
+    /** dark = biểu tượng thanh trạng thái màu tối (nền sáng) */
+    private fun statusIcons(dark: Boolean) = WindowCompat.getInsetsController(window, window.decorView).run {
+        isAppearanceLightStatusBars = dark; isAppearanceLightNavigationBars = dark
+    }
+
+    private fun capture() {
+        if (ContextCompat.checkSelfPermission(this, Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED) openCamera()
+        else camPerm.launch(Manifest.permission.CAMERA)
+    }
+
+    /** Camera riêng, tự hiện khung + flash. Nếu CameraX lỗi thì dùng camera hệ thống như cũ */
+    private fun openCamera() {
+        editing = false
+        val v = CameraScreen(this, ::newFile, onShot = { cam = null; add(it) }, onClose = { home() },
+            onFail = { home(); toast("Camera lỗi, dùng camera mặc định"); systemShot() })
+        cam = v
+        statusIcons(dark = false)
+        insets(v)
+        setContentView(v)
+        v.start()
+    }
+
+    private fun systemShot() {
+        val f = newFile(); shot = f.path
+        camera.launch(FileProvider.getUriForFile(this, "$packageName.files", f))
+    }
+
     private fun home() {
+        cam?.stop(); cam = null
         editing = false
         val list = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
         if (pages.isEmpty()) list.addView(TextView(this).apply {
@@ -115,10 +155,7 @@ class MainActivity : ComponentActivity() {
             }
         }
         screen(ScrollView(this).apply { addView(list) },
-            button("Chụp") {
-                val f = newFile(); shot = f.path
-                camera.launch(FileProvider.getUriForFile(this, "$packageName.files", f))
-            },
+            button("Chụp") { capture() },
             button("Thư viện") { gallery.launch(PickVisualMediaRequest(PickVisualMedia.ImageOnly)) },
             button("Xuất PDF") { if (pages.isEmpty()) toast("Chưa có trang") else askName() })
     }
@@ -139,7 +176,10 @@ class MainActivity : ComponentActivity() {
         lateinit var magic: MaterialButton
         fun label() = if (p.magic) "Magic Pro: BẬT" else "Magic Pro: TẮT"
         magic = button(label()) { p.magic = !p.magic; magic.text = label(); preview() }
-        screen(crop, magic,
+        lateinit var fill: MaterialButton
+        fun fillLabel() = if (p.fill) "Lấp nền trắng: BẬT" else "Lấp nền trắng: TẮT"
+        fill = button(fillLabel()) { p.fill = !p.fill; fill.text = fillLabel(); preview() }
+        screen(crop, magic, fill,
             button("Xoay 90°") { p.rot = (p.rot + 90) % 360; preview() },
             button("Tự nhận khung") { work({ Scan.detect(original) }) { crop.quad = it } },
             button("Toàn ảnh") { crop.quad = Scan.FULL },

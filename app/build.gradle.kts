@@ -28,4 +28,9 @@ dependencies {
     implementation("com.google.android.material:material:1.12.0")
     implementation("com.microsoft.onnxruntime:onnxruntime-android:1.20.0")
     implementation("org.opencv:opencv:4.10.0")
+    val camx = "1.4.1"
+    implementation("androidx.camera:camera-core:$camx")
+    implementation("androidx.camera:camera-camera2:$camx")
+    implementation("androidx.camera:camera-lifecycle:$camx")
+    implementation("androidx.camera:camera-view:$camx")
 }
