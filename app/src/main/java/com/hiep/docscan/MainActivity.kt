@@ -74,6 +74,7 @@ class MainActivity : ComponentActivity() {
         restore()
         level = getPreferences(MODE_PRIVATE).getInt("level", 1)
         shot = s?.getString("shot")
+        if (s == null) cleanStorage()
         onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
             override fun handleOnBackPressed() { if (editing || cam != null) home() else finish() }
         })
@@ -107,6 +108,23 @@ class MainActivity : ComponentActivity() {
                     o.getInt("filter"), o.getBoolean("fill"), o.getInt("ratio"))
             }.filter { File(it.path).exists() })
         }
+    }
+
+    /** Xoá ảnh mồ côi và model AI của bản cũ. Bỏ qua ảnh nếu file phiên bị hỏng để không xoá nhầm */
+    private fun cleanStorage() {
+        File(filesDir, "models").deleteRecursively()
+        if (session.exists() && runCatching { JSONArray(session.readText()) }.isFailure) return
+        val keep = pages.map { it.path }.toSet() + listOfNotNull(shot)
+        filesDir.listFiles()?.filter { it.name.startsWith("scan_") && it.path !in keep }?.forEach { it.delete() }
+    }
+
+    /** Ảnh gốc từ camera/thư viện rất nặng: thu về cạnh dài 3200 px (đủ cho PDF mức Tối đa) */
+    private fun shrink(path: String) {
+        val b = Scan.load(path, 3200)
+        val tmp = File("$path.tmp")
+        tmp.outputStream().use { b.compress(Bitmap.CompressFormat.JPEG, 90, it) }
+        b.recycle()
+        if (tmp.length() < File(path).length()) tmp.renameTo(File(path)) else tmp.delete()
     }
 
     override fun onStop() { super.onStop(); save() }
@@ -267,7 +285,7 @@ class MainActivity : ComponentActivity() {
             }.show()
     }
 
-    private fun add(path: String) = work({ Page(path, Scan.detect(Scan.load(path, 1600))) }) {
+    private fun add(path: String) = work({ shrink(path); Page(path, Scan.detect(Scan.load(path, 1600))) }) {
         val i = replacing?.let { old -> pages.indexOf(old) } ?: -1
         if (i >= 0) { File(pages[i].path).delete(); pages[i] = it } else pages.add(it)
         replacing = null
