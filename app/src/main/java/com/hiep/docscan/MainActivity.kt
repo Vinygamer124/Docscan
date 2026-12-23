@@ -4,8 +4,11 @@ import android.Manifest
 import android.content.pm.PackageManager
 import android.content.res.Configuration
 import android.graphics.Bitmap
+import android.graphics.BitmapFactory
+import android.util.LruCache
 import android.net.Uri
 import android.os.Bundle
+import android.view.Gravity
 import android.view.View
 import android.view.ViewGroup
 import android.widget.*
@@ -21,9 +24,12 @@ import androidx.core.view.WindowInsetsCompat
 import com.google.android.material.button.MaterialButton
 import com.google.android.material.dialog.MaterialAlertDialogBuilder
 import org.opencv.android.OpenCVLoader
+import org.json.JSONArray
+import org.json.JSONObject
 import java.io.ByteArrayOutputStream
 import java.io.File
 import java.util.Locale
+import java.util.UUID
 import java.util.concurrent.Executors
 import kotlin.concurrent.thread
 
@@ -36,6 +42,10 @@ class MainActivity : ComponentActivity() {
     private var cam: CameraScreen? = null
     private var level = 1
     private val thumbs = Executors.newSingleThreadExecutor() // lần lượt từng trang, tránh hết RAM
+
+    private val cache = LruCache<String, Bitmap>(40)
+    private var homeScroll: ScrollView? = null
+    private var scrollY = 0
 
     private class Level(val label: String, val max: Int, val jpeg: Int)
     private val levels = listOf(
@@ -61,9 +71,8 @@ class MainActivity : ComponentActivity() {
         super.onCreate(s)
         check(OpenCVLoader.initLocal())
         Ai.init(applicationContext)
-        Enhance.init(applicationContext)
-        @Suppress("DEPRECATION", "UNCHECKED_CAST")
-        (s?.getSerializable("pages") as? ArrayList<Page>)?.let { pages = it }
+        restore()
+        level = getPreferences(MODE_PRIVATE).getInt("level", 1)
         shot = s?.getString("shot")
         onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
             override fun handleOnBackPressed() { if (editing || cam != null) home() else finish() }
@@ -72,8 +81,35 @@ class MainActivity : ComponentActivity() {
     }
 
     override fun onSaveInstanceState(o: Bundle) {
-        super.onSaveInstanceState(o); o.putSerializable("pages", pages); o.putString("shot", shot)
+        super.onSaveInstanceState(o); o.putString("shot", shot)
     }
+
+    private val session get() = File(filesDir, "session.json")
+
+    /** Ghi ra file tạm rồi đổi tên để không hỏng dữ liệu khi app bị tắt giữa chừng */
+    private fun save() {
+        val a = JSONArray()
+        pages.forEach { p ->
+            a.put(JSONObject().put("path", p.path).put("quad", JSONArray(p.quad.map { it.toDouble() }))
+                .put("rot", p.rot).put("filter", p.filter).put("fill", p.fill).put("ratio", p.ratio))
+        }
+        val tmp = File(filesDir, "session.tmp")
+        tmp.writeText(a.toString()); tmp.renameTo(session)
+    }
+
+    private fun restore() {
+        runCatching {
+            val a = JSONArray(session.readText())
+            pages = ArrayList((0 until a.length()).map { i ->
+                val o = a.getJSONObject(i)
+                val q = o.getJSONArray("quad")
+                Page(o.getString("path"), FloatArray(8) { q.getDouble(it).toFloat() }, o.getInt("rot"),
+                    o.getInt("filter"), o.getBoolean("fill"), o.getInt("ratio"))
+            }.filter { File(it.path).exists() })
+        }
+    }
+
+    override fun onStop() { super.onStop(); save() }
 
     private fun newFile() = File(filesDir, "scan_${System.nanoTime()}.jpg")
     private fun toast(t: String) = Toast.makeText(this, t, Toast.LENGTH_SHORT).show()
@@ -96,25 +132,34 @@ class MainActivity : ComponentActivity() {
         if (main) com.google.android.material.R.attr.materialButtonStyle
         else com.google.android.material.R.attr.materialButtonOutlinedStyle
     ).apply {
-        text = t; isAllCaps = false; maxLines = 1
-        setPadding(dp(8), 0, dp(8), 0); setOnClickListener { if (!busy) f() }
+        text = t; isAllCaps = false; maxLines = 1; textSize = 13f; letterSpacing = 0f
+        cornerRadius = dp(12); insetTop = 0; insetBottom = 0; minWidth = 0; minimumWidth = 0
+        setPadding(dp(4), 0, dp(4), 0); setOnClickListener { if (!busy) f() }
     }
+
+    /** Nút phụ không viền */
+    private fun tool(t: String, f: () -> Unit) = button(t, false, f).apply { strokeWidth = 0 }
 
     private fun row(vararg v: View) = LinearLayout(this).apply {
-        setPadding(dp(8), 0, dp(8), 0)
-        v.forEach { addView(it, LinearLayout.LayoutParams(0, dp(52), 1f).apply { setMargins(dp(3), 0, dp(3), 0) }) }
+        isBaselineAligned = false   // chữ có dấu làm lệch baseline, khiến nút cao thấp
+        setPadding(dp(12), dp(4), dp(12), dp(4))
+        v.forEach { addView(it, LinearLayout.LayoutParams(0, dp(48), 1f).apply { setMargins(dp(4), 0, dp(4), 0) }) }
     }
 
-    private fun screen(title: String, body: View, vararg bars: View) {
+    private fun screen(title: String, body: View, vararg bars: View, action: View? = null) {
         val root = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
-        root.addView(TextView(this).apply {
-            text = title; textSize = 22f; setPadding(dp(20), dp(14), dp(20), dp(10))
-        })
+        val head = LinearLayout(this).apply {
+            gravity = Gravity.CENTER_VERTICAL; setPadding(dp(20), dp(8), dp(12), dp(8))
+        }
+        head.addView(TextView(this).apply { text = title; textSize = 22f }, LinearLayout.LayoutParams(0, -2, 1f))
+        action?.let { head.addView(it, -2, dp(40)) }
+        root.addView(head, -1, dp(60))
         root.addView(body, LinearLayout.LayoutParams(-1, 0, 1f))
         bars.forEach { root.addView(it) }
         statusIcons(dark = resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK != Configuration.UI_MODE_NIGHT_YES)
         insets(root)
         setContentView(root)
+        save()
     }
 
     private fun insets(root: View) = ViewCompat.setOnApplyWindowInsetsListener(root) { v, i ->
@@ -151,7 +196,26 @@ class MainActivity : ComponentActivity() {
         camera.launch(FileProvider.getUriForFile(this, "$packageName.files", f))
     }
 
+    /** Chỉ dựng lại ảnh của trang đã thay đổi: tra RAM, rồi đĩa, cuối cùng mới xử lý ảnh gốc */
+    private fun showThumb(p: Page, img: ImageView, width: Int) {
+        val snap = p.copy(quad = p.quad.clone())
+        val key = UUID.nameUUIDFromBytes(
+            "${snap.path}|${snap.quad.joinToString()}|${snap.rot}|${snap.filter}|${snap.fill}|${snap.ratio}|$width".toByteArray()
+        ).toString()
+        cache.get(key)?.let { img.setImageBitmap(it); return }
+        val height = dp(210)
+        thumbs.execute {
+            runCatching {
+                val f = File(cacheDir, "thumb_$key.jpg")
+                BitmapFactory.decodeFile(f.path) ?: Scan.thumb(snap, width, height).also { b ->
+                    f.outputStream().use { b.compress(Bitmap.CompressFormat.JPEG, 90, it) }
+                }
+            }.onSuccess { runOnUiThread { cache.put(key, it); img.setImageBitmap(it) } }
+        }
+    }
+
     private fun home() {
+        homeScroll?.let { if (it.isAttachedToWindow) scrollY = it.scrollY }
         cam?.stop(); cam = null
         editing = false
         val grid = GridLayout(this).apply { columnCount = 2; setPadding(dp(8), 0, dp(8), 0) }
@@ -161,23 +225,32 @@ class MainActivity : ComponentActivity() {
             val item = LinearLayout(this).apply {
                 orientation = LinearLayout.VERTICAL; setPadding(dp(8), dp(8), dp(8), dp(8))
                 addView(img, -1, dp(210))
-                addView(TextView(context).apply { text = "Trang ${i + 1}"; gravity = android.view.Gravity.CENTER })
+                addView(TextView(context).apply { text = "Trang ${i + 1}"; gravity = Gravity.CENTER; setPadding(0, dp(6), 0, 0) })
                 setOnClickListener { if (!busy) review(p) }
                 setOnLongClickListener { if (!busy) pageMenu(p); true }
             }
             grid.addView(item, ViewGroup.LayoutParams(cell, -2))
-            thumbs.execute {
-                runCatching { Scan.thumb(p, cell, dp(210)) }.onSuccess { runOnUiThread { img.setImageBitmap(it) } }
-            }
+            showThumb(p, img, cell)
         }
         val body: View = if (pages.isEmpty()) TextView(this).apply {
             text = "Chưa có trang nào\nBấm “Chụp” để quét trang đầu tiên"
             textSize = 17f; gravity = android.view.Gravity.CENTER
-        } else ScrollView(this).apply { addView(grid) }
-        screen(if (pages.isEmpty()) "DocScan" else "DocScan · ${pages.size} trang", body,
-            row(button("Nhập ảnh") { replacing = null; gallery.launch(PickVisualMediaRequest(PickVisualMedia.ImageOnly)) },
-                button("Chụp", true) { capture() },
-                button("Xuất PDF") { if (pages.isEmpty()) toast("Chưa có trang") else askName() }))
+        } else ScrollView(this).apply {
+            addView(grid); homeScroll = this
+            post { scrollTo(0, this@MainActivity.scrollY) }
+        }
+        val import = button("Nhập ảnh") { replacing = null; gallery.launch(PickVisualMediaRequest(PickVisualMedia.ImageOnly)) }
+        val pdf = button("Xuất PDF") { askName() }.apply { isEnabled = pages.isNotEmpty() }
+        screen(if (pages.isEmpty()) "DocScan" else "DocScan (${pages.size} trang)", body,
+            row(import, pdf), row(button("Chụp trang mới", true) { capture() }),
+            action = if (pages.isEmpty()) null else tool("Xoá tất cả") { clearAll() })
+    }
+
+    private fun clearAll() {
+        MaterialAlertDialogBuilder(this).setTitle("Xoá tất cả trang?")
+            .setMessage("Hãy xuất PDF trước nếu bạn còn cần tài liệu này.")
+            .setPositiveButton("Xoá") { _, _ -> pages.forEach { File(it.path).delete() }; pages.clear(); home() }
+            .setNegativeButton("Huỷ", null).show()
     }
 
     /** Giữ lâu một trang: đổi thứ tự hoặc xoá */
@@ -207,70 +280,30 @@ class MainActivity : ComponentActivity() {
             .setNegativeButton("Giữ lại", null).show()
     }
 
-    private fun chooseModel(p: Page) {
-        val have = Enhance.installed()
-        val get = Enhance.presets.filter { it.url.substringAfterLast('/') !in have }
-        val items = have.map { (if (it == Enhance.selected) "✓ " else "") + it } +
-            get.map { "Tải: ${it.label}" } + "Tải từ link Hugging Face…"
-        MaterialAlertDialogBuilder(this).setTitle("Model cải thiện")
-            .setItems(items.toTypedArray()) { _, i ->
-                when {
-                    i < have.size -> { Enhance.selected = have[i]; p.filter = AI; review(p) }
-                    i < have.size + get.size -> get[i - have.size].let { download(p, it.url, it.sha) }
-                    else -> {
-                        val input = EditText(this).apply { hint = "https://huggingface.co/…/model.onnx"; setSingleLine() }
-                        MaterialAlertDialogBuilder(this).setTitle("Link model (ảnh → ảnh)").setView(input)
-                            .setPositiveButton("Tải") { _, _ -> download(p, input.text.toString(), null) }
-                            .setNegativeButton("Huỷ", null).show()
-                    }
-                }
-            }.show()
-    }
-
-    private fun download(p: Page, url: String, sha: String?) {
-        if (busy) return
-        val text = TextView(this).apply { text = "Đang tải…"; setPadding(dp(24), dp(24), dp(24), dp(24)) }
-        val box = MaterialAlertDialogBuilder(this).setView(text).setCancelable(false).show()
-        busy = true
-        thread {
-            var last = -1
-            val res = runCatching { Enhance.install(url, sha) { pc ->
-                if (pc != last) { last = pc; runOnUiThread { text.text = "Đang tải… $pc%" } }
-            } }
-            runOnUiThread {
-                busy = false; box.dismiss()
-                res.onSuccess { p.filter = AI; review(p) }.onFailure { toast("Lỗi: ${it.message}") }
-            }
-        }
-    }
-
     /** Bước 1: chỉnh khung */
     private fun crop(p: Page): Unit = work({ Scan.load(p.path, 1600) }) { original ->
         editing = true
         val view = CropView(this).apply { image = original; quad = p.quad.clone() }
         screen("Chỉnh khung", view,
-            row(button("Tự nhận") { work({ Scan.detect(original) }) { view.quad = it } },
-                button("Toàn ảnh") { view.quad = Scan.FULL },
-                button("Tiếp tục", true) { p.quad = view.quad.clone(); review(p) }),
-            row(button("Bỏ") { discard(p) },
-                button("Chụp lại") { replacing = p; openCameraChecked() }))
+            row(tool("Tự nhận") { work({ Scan.detect(original) }) { view.quad = it } },
+                tool("Toàn ảnh") { view.quad = Scan.FULL },
+                tool("Chụp lại") { replacing = p; openCameraChecked() }),
+            row(button("Áp dụng", true) { p.quad = view.quad.clone(); review(p) }),
+            action = tool("Bỏ trang") { discard(p) })
     }
 
     /** Bước 2: xem kết quả ngay, chọn bộ lọc */
     private fun review(p: Page): Unit = work({ Scan.render(p, 1800) }) { b: Bitmap ->
         editing = true
-        val names = listOf("Gốc", "Magic Pro", "Xám", "Đen trắng")
+        val names = listOf("Gốc", "Rõ nét", "Xám", "Đen trắng")
         val filters = names.mapIndexed { i, n -> button(n, p.filter == i) { p.filter = i; review(p) } }
         screen("Trang ${pages.indexOf(p) + 1}", ZoomView(this, b),
             row(*filters.toTypedArray()),
-            row(button("Khung") { crop(p) },
-                button("Xoay") { p.rot = (p.rot + 90) % 360; review(p) },
-                button(if (p.fill) "Nền trắng ✓" else "Nền trắng") { p.fill = !p.fill; review(p) },
-                button("Xong", true) { home() }),
-            row(button("Tỉ lệ: " + listOf("Tự", "1:√2", "√2:1")[p.ratio]) { p.ratio = (p.ratio + 1) % 3; review(p) },
-                button("AI", p.filter == AI) {
-                    if (p.filter == AI || Enhance.selected == null) chooseModel(p) else { p.filter = AI; review(p) }
-                }))
+            row(tool("Cắt khung") { crop(p) },
+                tool("Xoay") { p.rot = (p.rot + 90) % 360; review(p) },
+                tool(if (p.fill) "✓ Tẩy nền" else "Tẩy nền") { p.fill = !p.fill; review(p) },
+                tool(listOf("Khổ tự do", "A4 dọc", "A4 ngang")[p.ratio]) { p.ratio = (p.ratio + 1) % 3; review(p) }),
+            action = button("Xong", true) { home() })
     }
 
     private fun askName() {
@@ -286,6 +319,7 @@ class MainActivity : ComponentActivity() {
             .setPositiveButton("Lưu") { _, _ ->
                 val n = input.text.toString().trim().removeSuffix(".pdf").replace(Regex("[\\\\/:*?\"<>|]"), "_")
                 level = group.checkedRadioButtonId - 1
+                getPreferences(MODE_PRIVATE).edit().putInt("level", level).apply()
                 savePdf.launch("${n.ifEmpty { "TaiLieu" }}.pdf")
             }
             .setNegativeButton("Huỷ", null).show()

@@ -17,7 +17,6 @@ const val ORIGINAL = 0
 const val MAGIC = 1
 const val GRAY = 2
 const val BW = 3
-const val AI = 4
 
 object Scan {
     val FULL get() = floatArrayOf(0f, 0f, 1f, 0f, 1f, 1f, 0f, 1f)
@@ -378,7 +377,7 @@ object Scan {
 
     /** Xử lý ở độ phân giải cao rồi mới thu nhỏ (INTER_AREA) cho vừa khung, nét chữ không bị vỡ */
     fun thumb(p: Page, maxW: Int, maxH: Int): Bitmap {
-        val b = render(p, 1400, ai = false)
+        val b = render(p, 1000)
         val s = minOf(1f, maxW.toFloat() / b.width, maxH.toFloat() / b.height)
         if (s >= 1f) return b
         val src = Mat(); Utils.bitmapToMat(b, src)
@@ -387,17 +386,13 @@ object Scan {
         return Bitmap.createBitmap(out.cols(), out.rows(), Bitmap.Config.ARGB_8888).also { Utils.matToBitmap(out, it) }
     }
 
-    fun render(p: Page, max: Int, ai: Boolean = true): Bitmap {
+    fun render(p: Page, max: Int): Bitmap {
         // tỉ lệ cố định tính theo trang SAU khi xoay
         val fixed = if (p.ratio == 0) null else if ((p.ratio == 1) == (p.rot % 180 == 0)) 0.7071 else 1.4142
         val m = warp(load(p.path, minOf(max * 2, 4096)), p.quad, max, fixed)   // nạp ảnh lớn để giấy sau cắt vẫn nét
         if (p.filter != ORIGINAL) Dewarp.apply(m)
         val outside = if (p.fill) outsideMask(m) else null  // tính trước Magic, tô trắng sau cùng
-        if (p.filter == AI) {
-            // thumbnail hoặc chưa cài model: dùng Magic cho nhanh
-            val used = ai && Enhance.apply(m)
-            if (!used || !Enhance.binary) filter(m, MAGIC)
-        } else filter(m, p.filter)
+        filter(m, p.filter)
         outside?.let { m.setTo(Scalar(255.0, 255.0, 255.0, 255.0), it) }
         if (p.fill && p.filter != ORIGINAL) cleanEdges(m)
         if (p.rot != 0) Core.rotate(m, m, p.rot / 90 - 1)

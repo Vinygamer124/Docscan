@@ -26,6 +26,7 @@ git fetch origin
 # Nối tiếp lịch sử có sẵn trên repo, tránh bị từ chối push
 if git rev-parse -q --verify origin/main >/dev/null; then git reset -q origin/main; fi
 git add --ignore-removal .
+git rm -q --ignore-unmatch app/src/main/java/com/hiep/docscan/Enhance.kt
 git commit --allow-empty -m "Cập nhật DocScan"
 git push origin HEAD:main
 echo "Xem build: $URL/actions"

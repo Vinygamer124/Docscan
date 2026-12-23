@@ -31,4 +31,6 @@ jobs:
         env: { GH_TOKEN: "${{ github.token }}" }
         run: |
           cp app/build/outputs/apk/release/app-release.apk DocScan-1.0.$VERSION_CODE.apk
-          gh release create v1.0.$VERSION_CODE DocScan-*.apk --generate-notes --target $GITHUB_SHA
+          APK=DocScan-1.0.$VERSION_CODE.apk
+          gh release create v1.0.$VERSION_CODE $APK --title "DocScan 1.0.$VERSION_CODE" --generate-notes --target $GITHUB_SHA \
+            || gh release upload v1.0.$VERSION_CODE $APK --clobber

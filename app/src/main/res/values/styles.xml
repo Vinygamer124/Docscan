@@ -1,0 +1,11 @@
+<resources>
+  <style name="Theme.DocScan" parent="Theme.Material3.DayNight.NoActionBar">
+    <item name="colorPrimary">@color/ui_brand</item>
+    <item name="colorOnPrimary">@color/ui_on</item>
+    <item name="android:colorBackground">@color/ui_bg</item>
+    <item name="colorSurface">@color/ui_bg</item>
+    <item name="colorSurfaceContainerHigh">@color/ui_card</item>
+    <item name="android:statusBarColor">@color/ui_bg</item>
+    <item name="android:navigationBarColor">@color/ui_bg</item>
+  </style>
+</resources>
